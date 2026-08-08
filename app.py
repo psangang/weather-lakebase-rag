@@ -23,6 +23,7 @@ from flask import Flask, jsonify, render_template, request
 from sentence_transformers import SentenceTransformer
 
 import lakebase
+from databricks.sdk.service.serving import ChatMessage, ChatMessageRole
 from massive_client import MassiveClient
 from weather_client import WeatherClient
 
@@ -451,7 +452,7 @@ def _summarize_weather_results(query: str, results: list[dict]) -> str:
     try:
         response = _w.serving_endpoints.query(
             name=LLM_SERVING_ENDPOINT,
-            messages=[{"role": "user", "content": prompt}],
+            messages=[ChatMessage(role=ChatMessageRole.USER, content=prompt)],
             max_tokens=200,
         )
         return response.choices[0].message.content.strip()
