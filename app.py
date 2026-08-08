@@ -50,6 +50,11 @@ DEFAULT_WEATHER_LOCATIONS = [
 EMBEDDING_MODEL_NAME = os.environ.get("EMBEDDING_MODEL", "sentence-transformers/all-MiniLM-L6-v2")
 _embedding_model = SentenceTransformer(EMBEDDING_MODEL_NAME)
 
+# Databricks Foundation Model Serving endpoint used for the optional RAG
+# summary in GET /weather/search. Change via env var if your workspace uses
+# a different pay-per-token endpoint name (Compute > Serving in the UI).
+LLM_SERVING_ENDPOINT = os.environ.get("LLM_SERVING_ENDPOINT", "databricks-meta-llama-3-3-70b-instruct")
+
 # Tickers to fetch news for by default (comma-separated), e.g. "AAPL,MSFT,GOOGL"
 DEFAULT_NEWS_TICKERS = [
     t.strip().upper()
@@ -386,12 +391,82 @@ def sync_weather():
     return jsonify({"synced": total, "locations": synced_locations})
 
 
+def _run_weather_search(query: str, top_k: int = 5, source_type: str | None = None) -> list[dict]:
+    """
+    Core retrieval step: embed the query, find the top_k nearest chunks in
+    weather_embeddings via pgvector cosine distance, optionally restricted
+    to one source_type ("alert" or "forecast"). Shared by both the POST and
+    GET /weather/search routes so the SQL lives in exactly one place.
+    """
+    count = lakebase.run_query(f"SELECT count(*) AS n FROM {WEATHER_EMBEDDINGS_TABLE}")
+    if not count or count[0]["n"] == 0:
+        return []
+
+    query_embedding = _embedding_model.encode(query).tolist()
+    embedding_literal = "[" + ",".join(repr(float(x)) for x in query_embedding) + "]"
+
+    where_clause = "WHERE d.source_type = %s" if source_type else ""
+    params = [embedding_literal]
+    if source_type:
+        params.append(source_type)
+    params.append(embedding_literal)
+    params.append(top_k)
+
+    return lakebase.run_query(
+        f"""
+        SELECT d.id AS document_id, d.location, d.source_type, d.headline,
+               d.narrative_text, e.chunk_text,
+               1 - (e.embedding <=> %s::vector) AS similarity
+        FROM {WEATHER_EMBEDDINGS_TABLE} e
+        JOIN {WEATHER_DOCS_TABLE} d ON d.id = e.document_id
+        {where_clause}
+        ORDER BY e.embedding <=> %s::vector
+        LIMIT %s
+        """,
+        tuple(params),
+    )
+
+
+def _summarize_weather_results(query: str, results: list[dict]) -> str:
+    """
+    Basic RAG step: hand the top retrieved chunks to a Databricks-hosted LLM
+    and ask for a short natural-language answer grounded only in that text.
+    Uses the pay-per-token Foundation Model Serving endpoint already
+    reachable via the same WorkspaceClient used elsewhere in this app - no
+    separate API key needed.
+    """
+    if not results:
+        return "No matching weather documents were found for this query."
+
+    context = "\n\n".join(
+        f"[{r['location']} - {r['source_type']}] {r['chunk_text']}" for r in results
+    )
+    prompt = (
+        "You are a weather assistant. Answer the user's question in 2-4 "
+        "sentences, using ONLY the weather excerpts below. If the excerpts "
+        "don't answer the question, say so plainly instead of guessing.\n\n"
+        f"Question: {query}\n\nExcerpts:\n{context}"
+    )
+
+    try:
+        response = _w.serving_endpoints.query(
+            name=LLM_SERVING_ENDPOINT,
+            messages=[{"role": "user", "content": prompt}],
+            max_tokens=200,
+        )
+        return response.choices[0].message.content.strip()
+    except Exception as exc:  # noqa: BLE001 - summary is best-effort, never fatal
+        logger.warning("LLM summary failed: %s", exc)
+        return "(Summary unavailable: " + str(exc) + ")"
+
+
 @app.route("/weather/search", methods=["POST"])
 def search_weather():
     """
     Semantic search over weather_embeddings using pgvector cosine distance.
 
-    Body: {"query": "flash flood risk this weekend", "top_k": 5}
+    Body: {"query": "flash flood risk this weekend", "top_k": 5,
+           "source_type": "alert"}  (source_type optional)
     Returns the top_k most similar chunks, each with location, headline,
     narrative text, the matched chunk, and a similarity score in [0, 1].
     """
@@ -408,26 +483,46 @@ def search_weather():
         top_k = 5
     top_k = max(1, min(top_k, 20))  # clamp to [1, 20] per the spec
 
-    count = lakebase.run_query(f"SELECT count(*) AS n FROM {WEATHER_EMBEDDINGS_TABLE}")
-    if not count or count[0]["n"] == 0:
-        return jsonify({"query": query, "results": []})
+    # Optional filter: restrict retrieval to one source (e.g. "alert" or
+    # "forecast"), so a query can ask "just show me active warnings" vs.
+    # "just show me the forecast discussion" instead of mixing both.
+    source_type = (body.get("source_type") or "").strip() or None
 
-    query_embedding = _embedding_model.encode(query).tolist()
-    embedding_literal = "[" + ",".join(repr(float(x)) for x in query_embedding) + "]"
+    results = _run_weather_search(query, top_k=top_k, source_type=source_type)
+    return jsonify({"query": query, "source_type": source_type, "results": results})
 
-    rows = lakebase.run_query(
-        f"""
-        SELECT d.id AS document_id, d.location, d.headline, d.narrative_text,
-               e.chunk_text,
-               1 - (e.embedding <=> %s::vector) AS similarity
-        FROM {WEATHER_EMBEDDINGS_TABLE} e
-        JOIN {WEATHER_DOCS_TABLE} d ON d.id = e.document_id
-        ORDER BY e.embedding <=> %s::vector
-        LIMIT %s
-        """,
-        (embedding_literal, embedding_literal, top_k),
-    )
-    return jsonify({"query": query, "results": rows})
+
+@app.route("/weather/search", methods=["GET"])
+def search_weather_get():
+    """
+    GET variant of semantic search, with an optional RAG summary.
+
+    Query params: ?query=flash+flood+risk&top_k=5&source_type=alert&summary=true
+    Same retrieval as the POST route. When summary=true, also calls an LLM
+    to write a short natural-language answer grounded in the retrieved
+    chunks (basic RAG) - this is the stretch-goal addition.
+    """
+    ensure_weather_tables()
+
+    query = (request.args.get("query") or "").strip()
+    if not query:
+        return jsonify({"error": "Missing required query param: query"}), 400
+
+    try:
+        top_k = int(request.args.get("top_k", 5))
+    except (TypeError, ValueError):
+        top_k = 5
+    top_k = max(1, min(top_k, 20))
+
+    source_type = (request.args.get("source_type") or "").strip() or None
+    want_summary = request.args.get("summary", "").lower() in ("1", "true", "yes")
+
+    results = _run_weather_search(query, top_k=top_k, source_type=source_type)
+
+    payload = {"query": query, "source_type": source_type, "results": results}
+    if want_summary:
+        payload["summary"] = _summarize_weather_results(query, results)
+    return jsonify(payload)
 
 
 def _upsert_weather_batch(docs: list[dict]) -> int:
