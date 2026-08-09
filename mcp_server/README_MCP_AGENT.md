@@ -74,6 +74,15 @@ Tool called: `get_current_weather({"location": "Tokyo"})`
 
 **Agent's answer:** "The current temperature in Tokyo is 73°F with mainly clear skies. It's quite humid at 96% with very light winds around 1.4 mph."
 
+I'll check the weather for that location.
+main_default_weather-mcp-service__get_current_weather
+{
+  "location": "Zzyzxplace"
+}
+Output
+{ "error": "Could not resolve location: 'Zzyzxplace'" }
+I couldn't find a location called "Zzyzxplace" - the weather service wasn't able to resolve that location. Could you double-check the spelling or provide more details like the city and state/country? That would help me get you the weather information you're looking for.
+
 ### Observations
 
 - The agent correctly chose `get_forecast` for the two future-looking questions
