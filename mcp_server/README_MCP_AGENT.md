@@ -1,3 +1,10 @@
+> **Scope note:** this branch inherits the Day 2 weather-RAG files
+> (`app.py`, `weather_client.py`, `massive_client.py`, `lakebase.py`,
+> `templates/`, `README_WEATHER.md`) from `main` since it's a branch, not a
+> fresh repo. Those files are unrelated to this submission. Everything for
+> Day 3 lives in `mcp_server/`, `agent_system_prompt.md`, and this file.
+
+
 # Weather Forecast MCP Server + Agent
 
 Day 3 homework: an MCP server exposing weather-forecast tools, wired to a
