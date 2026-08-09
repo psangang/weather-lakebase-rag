@@ -174,6 +174,4 @@ def predict_umbrella_needed(location: str, date: str | None = None) -> dict:
 if __name__ == "__main__":
     port = int(os.getenv("PORT", 8001))
     logger.info("Starting weather MCP server on port %s (streamable-http)", port)
-    mcp.settings.port = port
-    mcp.settings.host = "0.0.0.0"
-    mcp.run(transport="streamable-http")
+    mcp.run(transport="streamable-http", host="0.0.0.0", port=port)

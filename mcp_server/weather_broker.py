@@ -23,8 +23,6 @@ _GEOCODING_URL = "https://geocoding-api.open-meteo.com/v1/search"
 _FORECAST_URL = "https://api.open-meteo.com/v1/forecast"
 _TIMEOUT = 10
 
-# WMO weather interpretation codes -> plain-English description.
-# https://open-meteo.com/en/docs (see "WMO Weather interpretation codes")
 _WEATHER_CODES: dict[int, str] = {
     0: "clear sky",
     1: "mainly clear",
@@ -138,16 +136,13 @@ def fetch_daily_forecast(latitude: float, longitude: float, days: int = 5) -> li
     [{"date": "2026-08-10", "high_f": float, "low_f": float,
       "precipitation_probability_pct": float, "conditions": str}, ...]
     """
-    days = max(1, min(days, 16))  # Open-Meteo supports up to 16 days
+    days = max(1, min(days, 16))
     resp = requests.get(
         _FORECAST_URL,
         params={
             "latitude": latitude,
             "longitude": longitude,
-            "daily": (
-                "temperature_2m_max,temperature_2m_min,"
-                "precipitation_probability_max,weather_code"
-            ),
+            "daily": "temperature_2m_max,temperature_2m_min,precipitation_probability_max,weather_code",
             "temperature_unit": "fahrenheit",
             "timezone": "auto",
             "forecast_days": days,
@@ -159,4 +154,19 @@ def fetch_daily_forecast(latitude: float, longitude: float, days: int = 5) -> li
 
     dates = daily.get("time", [])
     highs = daily.get("temperature_2m_max", [])
-    lows = daily.get("temperature_2m_min",
+    lows = daily.get("temperature_2m_min", [])
+    precip = daily.get("precipitation_probability_max", [])
+    codes = daily.get("weather_code", [])
+
+    out = []
+    for i, date in enumerate(dates):
+        out.append(
+            {
+                "date": date,
+                "high_f": highs[i] if i < len(highs) else None,
+                "low_f": lows[i] if i < len(lows) else None,
+                "precipitation_probability_pct": precip[i] if i < len(precip) else None,
+                "conditions": _describe_code(codes[i] if i < len(codes) else None),
+            }
+        )
+    return out
