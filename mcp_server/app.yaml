@@ -1,0 +1,10 @@
+command: ["python", "weather_mcp_server.py"]
+
+# No secrets needed - Open-Meteo requires no API key. If you swap in a
+# weather API that does need one (e.g. WeatherAPI.com), add an env block
+# here pulling from a Databricks secret scope, same pattern as
+# mcp_server/app.yaml in the Day 3 reference repo:
+#
+# env:
+#   - name: "WEATHER_API_KEY"
+#     valueFrom: "weather/api-key"
